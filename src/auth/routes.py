@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, status, BackgroundTasks, UploadFile, File, Request
+from fastapi import APIRouter, Depends, status, BackgroundTasks, UploadFile, File, Request, HTTPException
 from fastapi.responses import JSONResponse
 from sqlmodel.ext.asyncio.session import AsyncSession
 from .services import UserServices
@@ -8,6 +8,8 @@ from src.db.main import get_session
 from fastapi.encoders import jsonable_encoder
 from src.utils.api_response import APIResponse, FlexibleAPIResponse
 from src.utils.token import create_verification_token
+
+import os
 
 auth_router = APIRouter()
 user_services = UserServices()
@@ -71,21 +73,33 @@ async def logout(refresh_token: str, session: AsyncSession = Depends(get_session
     await user_services.logout(refresh_token, session)
     return APIResponse(message="Logged out successfully", data={})
 
-@auth_router.post("/users/{user_id}/upload-image", response_model=APIResponse[ImageOut], status_code=201)
-async def upload_profile_image(user_id: str, request: Request, file: UploadFile = File(...), session: AsyncSession = Depends(get_session)):
+@auth_router.post("/user/{user_id}/upload-profile", response_model=APIResponse[dict])
+async def upload_profile(
+    user_id: str,
+    file: UploadFile = File(...),
+    session: AsyncSession = Depends(get_session),
+):
     try:
-        rel_path = await user_services.upload_profile_image(user_id, file, session)
-        image_url = f"{MEDIA_URL}/{rel_path}"  # Build public URL from relative path
+        file_path = await user_services.upload_profile_image(user_id, file, session)
         return APIResponse(
             message="Profile image uploaded successfully",
-            data=ImageOut(image_path=rel_path, image_url=image_url),
+            data={"file_path": file_path},
         )
     except Exception as e:
-        # Let known HTTPException bubble automatically. If you prefer, you can:
-        #   - re-raise if isinstance(e, HTTPException)
-        #   - or convert non-HTTP errors to a clean HTTP 500
-        if hasattr(e, "status_code"):
-            raise
-        raise ServerError("Failed to upload profile image") from e
+        raise HTTPException(status_code=400, detail=str(e))
+    
+@auth_router.delete("/user/{user_id}/delete-profile", response_model=APIResponse[dict])
+async def delete_profile(
+    user_id: str,
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        await user_services.delete_profile_image(user_id, session)
+        return APIResponse(
+            message="Profile image deleted successfully",
+            data={}
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     

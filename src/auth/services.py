@@ -22,10 +22,9 @@ from uuid import uuid4
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
 PROFILE_SUBDIR = "profile_images"
-MEDIA_ROOT = Path("var/media").resolve()
-ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
-MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+MEDIA_ROOT = Path("uploads").resolve()
 PROFILE_DIR = MEDIA_ROOT / PROFILE_SUBDIR
 PROFILE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -193,93 +192,73 @@ class UserServices:
         else:
             raise InvalidCredentials("Wrong token passed !")
         
-    async def upload_profile_image(self,user_id: str, file: UploadFile, session: AsyncSession) -> str:
-        """
-        Returns a **relative** path like 'profile_images/abcd-1234.jpg'
-        Only path/DB logic lives here. Building a public URL should be done at the edge (route or helper).
-        """
-        if not file or not file.filename:
-            raise HTTPException(status_code=400, detail="No file sent.")
-        if file.content_type not in ALLOWED_CONTENT_TYPES:
-            raise HTTPException(status_code=415, detail="Unsupported image type.")
+    async def upload_profile_image(
+        self, user_id: str, file: UploadFile, session: AsyncSession
+    ) -> str:
 
-        user_exists_statement = select(User).where(
-            User.uid == user_id
-        )
-        result = await session.exec(user_exists_statement)
-        user_exists = result.scalars().first()
-        if not user_exists:
+        # 1. Validate user
+        user = await session.get(User, user_id)
+        if not user:
             raise ResourceNotFound("User not found")
-        # 3) Decide final filename (never trust client-supplied names)
+
+        # 2. Validate file type
+        ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
+        if file.content_type not in ALLOWED_CONTENT_TYPES:
+            raise HTTPException(status_code=400, detail="Unsupported file type")
+
+        # 3. Generate safe file name
         ext = self._pick_extension(file.content_type, file.filename)
-        new_filename = f"{user_id}_{uuid4().hex}{ext}"
-        rel_path = f"{PROFILE_SUBDIR}/{new_filename}"
-        tmp_path = PROFILE_DIR / f"{new_filename}.part"
-        final_path = PROFILE_DIR / new_filename
-
-        # 4) Stream to disk asynchronously with size limit
-        size = 0
+        filename = f"{uuid4().hex}{ext}"
+        dest = PROFILE_DIR / filename
+        MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+        
+        # 4. Save file with aiofiles
         try:
-            async with aiofiles.open(tmp_path, "wb") as out:
-                while True:
-                    chunk = await file.read(1_048_576)  # 1 MB chunks
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    if size > MAX_BYTES:
-                        # Remove partial then fail with 413
-                        await out.close()
-                        await aiofiles.os.remove(tmp_path)
-                        raise HTTPException(status_code=413, detail="File too large (max 5 MB).")
-                    await out.write(chunk)
+            content = await file.read()
+            if len(content) > MAX_BYTES:
+                raise HTTPException(status_code=400, detail="File too large")
 
-            # Atomic-ish: rename temp → final
-            await aiofiles.os.rename(tmp_path, final_path)
+            async with aiofiles.open(dest, "wb") as out_file:
+                await out_file.write(content)
+        finally:
+            await file.close()
 
-            # 5) Update DB (store relative path), remove old image after commit
-            old_rel: Optional[str] = user_exists.profile_image
-            user_exists.profile_image = rel_path
+        # 5. Update user record (store relative path)
+        user.profile_image = str(Path("uploads") / PROFILE_SUBDIR / filename)
+        session.add(user)
+        await session.commit()
+        await session.refresh(user)
 
-            try:
-                async with session.begin():  # handles commit/rollback
-                    session.add(user_exists)
-            except SQLAlchemyError as e:
-                # DB failed — delete the new file to avoid orphan
-                try:
-                    await aiofiles.os.remove(final_path)
-                except FileNotFoundError:
-                    pass
-                raise DatabaseError(str(e)) from e
+        return user.profile_image
+    
 
-            # 6) Post-commit cleanup of old file (best effort)
-            if old_rel:
-                old_abs = MEDIA_ROOT / old_rel
-                try:
-                    await aiofiles.os.remove(old_abs)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    # Don't fail the request if cleanup fails
-                    pass
+    async def delete_profile_image(self, user_id: str, session: AsyncSession) -> None:
+        """
+        Deletes user's profile image from disk and clears DB field.
+        """
 
-            return rel_path
+        # 1. Validate user
+        user = await session.get(User, user_id)
+        if not user:
+            raise ResourceNotFound("User not found")
 
-        except HTTPException:
-            # Re-raise expected HTTP errors
-            raise
-        except (OSError, IOError) as e:
-            # File system issues
-            try:
-                if tmp_path.exists():
-                    await aiofiles.os.remove(tmp_path)
-            except Exception:
-                pass
-            raise DatabaseError(f"File operation failed: {e}") from e
+        # 2. Check if profile image exists
+        if not user.profile_image:
+            raise HTTPException(status_code=404, detail="No profile image to delete")
+
+        file_path = Path(user.profile_image)  # stored relative path
+        abs_path = Path.cwd() / file_path
+
+        # 3. Delete from disk
+        try:
+            if abs_path.exists():
+                await aiofiles.os.remove(abs_path)
         except Exception as e:
-            # Anything unexpected
-            try:
-                if tmp_path.exists():
-                    await aiofiles.os.remove(tmp_path)
-            except Exception:
-                pass
-            raise DatabaseError("Unexpected error during upload") from e
+            logger.warning(f"Failed to remove file {abs_path}: {e}")
+
+        # 4. Update DB
+        user.profile_image = None
+        session.add(user)
+        await session.commit()
+        await session.refresh(user)
+

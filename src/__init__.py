@@ -1,4 +1,5 @@
 from fastapi import FastAPI, status
+from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 from src.auth.routes import auth_router
@@ -27,6 +28,7 @@ def create_app() -> FastAPI:
         version=version,
         lifespan=lifespan
     )
+    app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
     
     app.include_router(auth_router, prefix="/api/{version}/auth", tags=['auths'])
     app.include_router(book_router, prefix="/api/{version}/book", tags=['books'])
